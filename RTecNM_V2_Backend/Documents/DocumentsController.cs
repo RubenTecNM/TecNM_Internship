@@ -95,8 +95,8 @@ public class DocumentsController : ControllerBase
 
             if (!isStaff && (dto.DocumentType.Equals(DocumentType.Formato29V2, StringComparison.OrdinalIgnoreCase) || dto.DocumentType.Equals(DocumentType.Formato30, StringComparison.OrdinalIgnoreCase)))
             {
-                var docsResult = await _documentService.GetByProjectPagedAsync(dto.ProjectId, new PaginationQuery { PageNumber = 1, PageSize = 100 });
-                var f29 = docsResult.Data?.Items.FirstOrDefault(d => d.DocumentType.Equals(DocumentType.Formato29, StringComparison.OrdinalIgnoreCase));
+                var projectDocs = await _documentRepository.GetActiveByProjectIdAsync(dto.ProjectId);
+                var f29 = projectDocs.OrderByDescending(d => d.Id).FirstOrDefault(d => d.DocumentType.Equals(DocumentType.Formato29, StringComparison.OrdinalIgnoreCase));
                 if (f29 == null || !string.Equals(f29.Status, DocumentStatus.Approved, StringComparison.OrdinalIgnoreCase))
                 {
                     return StatusCode(400, new { message = "No se permite la subida del Formato 29 (segunda entrega) ni Formato 30. El primer Formato 29 debe estar previamente entregado y aprobado por la Coordinación." });
@@ -109,13 +109,17 @@ public class DocumentsController : ControllerBase
             var result = await _documentService.UploadDocumentAsync(dto, UploadsRootPath);
             return CreatedAtAction(nameof(GetByProject), new { projectId = result.ProjectId }, result);
         }
+        catch (KeyNotFoundException ex)
+        {
+            return NotFound(new { message = ex.Message });
+        }
         catch (ArgumentException ex)
         {
             return BadRequest(new { message = ex.Message });
         }
         catch (InvalidOperationException ex)
         {
-            return NotFound(new { message = ex.Message });
+            return BadRequest(new { message = ex.Message });
         }
     }
 
@@ -165,7 +169,7 @@ public class DocumentsController : ControllerBase
         try
         {
             var document = await _documentRepository.GetByIdAsync(id);
-            if (document is null || !document.IsActive)
+            if (document is null)
                 return NotFound(new { message = $"Documento con ID {id} no encontrado." });
 
             var denied = await EnsureProjectAccessAsync(document.ProjectId);
@@ -193,7 +197,7 @@ public class DocumentsController : ControllerBase
         try
         {
             var document = await _documentRepository.GetByIdAsync(id);
-            if (document is null || !document.IsActive)
+            if (document is null)
                 return NotFound(new { message = $"Documento con ID {id} no encontrado." });
 
             var denied = await EnsureProjectAccessAsync(document.ProjectId);
@@ -238,6 +242,18 @@ public class DocumentsController : ControllerBase
     {
         try
         {
+            var doc = await _documentRepository.GetByIdAsync(id);
+            if (doc == null || !doc.IsActive)
+            {
+                return NotFound(new { message = $"Documento con ID {id} no encontrado." });
+            }
+
+            var access = await _projectService.CanAccessProjectAsync(doc.ProjectId);
+            if (!access.IsSuccess)
+            {
+                return StatusCode(access.StatusCode ?? 403, new { message = access.ErrorMessage });
+            }
+
             var result = await _documentService.UpdateStatusAsync(id, dto);
             if (result == null)
             {
@@ -327,5 +343,19 @@ public class DocumentsController : ControllerBase
 
         var fileName = $"expedientes_digitales_{DateTime.Now:yyyyMMdd_HHmmss}.xlsx";
         return File(result.Data!, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", fileName);
+    }
+
+    /// <summary>
+    /// Consulta el checklist de documentos faltantes y entregados para un residente (vista de asesor)
+    /// </summary>
+    [HttpGet("project/{projectId:long}/missing-checklist")]
+    [Authorize(Roles = "admin,departmenthead,academic,academico,director,jefecarrera,careerhead,coordinadora,coordinator,advisor")]
+    public async Task<IActionResult> GetMissingDocumentsChecklist(long projectId)
+    {
+        var result = await _documentService.GetMissingDocumentsChecklistAsync(projectId);
+        if (!result.IsSuccess)
+            return StatusCode(result.StatusCode ?? 400, new { message = result.ErrorMessage });
+
+        return Ok(result.Data);
     }
 }

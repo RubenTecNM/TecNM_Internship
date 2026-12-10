@@ -12,6 +12,7 @@ import TecnmAdvisorFilter from '@/components/common/TecnmAdvisorFilter.vue'
 import TecnmTableToolbar from '@/components/common/TecnmTableToolbar.vue'
 import TecnmExportButton from '@/components/common/TecnmExportButton.vue'
 import apiClient, { getUploadErrorMessage } from '@/services/api'
+import { loadProjectDocuments } from '@/services/documentWorkflow'
 
 const route = useRoute()
 const authStore = useAuthStore()
@@ -20,16 +21,19 @@ const { showAudit } = useAudit()
 const { confirm } = useConfirm()
 
 const isStudent = computed(() =>
-  authStore.hasRole('student') && !authStore.hasRole('admin', 'departmenthead', 'advisor', 'vinculacion', 'director')
+  authStore.hasRole('student') && !authStore.hasRole('admin', 'departmenthead', 'advisor', 'vinculacion', 'director', 'jefecarrera', 'careerhead')
 )
 const isAdvisor = computed(() =>
   authStore.hasRole('advisor') && !authStore.hasRole('admin', 'departmenthead')
+)
+const isCareerHead = computed(() =>
+  authStore.isCareerHead || authStore.hasRole('jefecarrera', 'careerhead')
 )
 const isStaff = computed(() =>
   authStore.hasRole('admin') || authStore.hasRole('departmenthead') || authStore.hasRole('vinculacion') || authStore.hasRole('director')
 )
 const canEvaluateDoc = computed(() =>
-  !authStore.isReadOnly && (isStaff.value || isAdvisor.value)
+  !authStore.isReadOnly && (isStaff.value || isAdvisor.value || isCareerHead.value)
 )
 
 function canEvaluateThisDoc(doc) {
@@ -37,9 +41,9 @@ function canEvaluateThisDoc(doc) {
   if (authStore.isAdmin) return true
   const docType = (doc?.documentType || '').toLowerCase()
   if (docType.startsWith('avance_')) {
-    return isAdvisor.value
+    return isAdvisor.value || isCareerHead.value
   }
-  return isStaff.value || isAdvisor.value
+  return isStaff.value || isAdvisor.value || isCareerHead.value
 }
 const canAssignAdvisor = computed(() => {
   if (authStore.isReadOnly) return false
@@ -137,14 +141,60 @@ const isExportingMatrix = ref(false)
 
 const currentProject = ref(null)
 const documents = ref([])
+const workflowDocuments = ref([])
 const isLoading = ref(false)
 const errorMessage = ref('')
 const alertMessage = ref('')
 const alertType = ref('info')
 
+// Comprobación de documentos faltantes para Asesores (y Jefes de Carrera como asesores de sus propios asesorados)
+const canViewAdvisorMissingChecklist = computed(() => {
+  if (isStudent.value) return false
+  if (!currentProject.value?.id) return false
+  return (
+    authStore.isAdmin ||
+    authStore.isAdvisor ||
+    authStore.isCareerHead ||
+    authStore.hasRole('advisor', 'asesor', 'jefecarrera', 'careerhead', 'admin')
+  )
+})
+
+const missingChecklist = ref(null)
+const isLoadingMissingChecklist = ref(false)
+const missingChecklistError = ref('')
+
+async function loadMissingChecklist() {
+  if (!canViewAdvisorMissingChecklist.value || !currentProject.value?.id) {
+    missingChecklist.value = null
+    return
+  }
+  isLoadingMissingChecklist.value = true
+  missingChecklistError.value = ''
+  try {
+    const res = await apiClient.get(`/v1/documents/project/${currentProject.value.id}/missing-checklist`)
+    missingChecklist.value = res.data
+  } catch (err) {
+    if (err.response?.status === 403) {
+      missingChecklist.value = null
+    } else {
+      missingChecklistError.value = 'No se pudo cargar el estado de documentos pendientes.'
+    }
+  } finally {
+    isLoadingMissingChecklist.value = false
+  }
+}
+
+watch(() => currentProject.value?.id, (newId) => {
+  if (newId) {
+    loadMissingChecklist()
+  } else {
+    missingChecklist.value = null
+  }
+})
+
 // Gestión y Carga de Asesor Académico en Expediente
 const cartaAceptacionDoc = computed(() => {
-  return documents.value.find(
+  return workflowDocuments.value.find(
     (d) => ['carta_aceptacion', 'carta_aprobacion'].includes((d.documentType || '').toLowerCase()) && d.isActive
   ) || null
 })
@@ -271,31 +321,31 @@ const isProjectApproved = computed(() => {
 })
 
 const hasApprovedFormato29 = computed(() => {
-  return (documents.value || []).some(
+  return (workflowDocuments.value || []).some(
     (d) => d.documentType === 'formato_29' && (d.status === 'approved' || d.status === 1) && d.isActive
   )
 })
 
 const hasApprovedFormato29v2 = computed(() => {
-  return (documents.value || []).some(
+  return (workflowDocuments.value || []).some(
     (d) => d.documentType === 'formato_29v2' && (d.status === 'approved' || d.status === 1) && d.isActive
   )
 })
 
 const hasApprovedFormato30 = computed(() => {
-  return (documents.value || []).some(
+  return (workflowDocuments.value || []).some(
     (d) => d.documentType === 'formato_30' && (d.status === 'approved' || d.status === 1) && d.isActive
   )
 })
 
 const hasApprovedCartaTerminacion = computed(() => {
-  return (documents.value || []).some(
+  return (workflowDocuments.value || []).some(
     (d) => d.documentType === 'carta_terminacion' && ['approved', 'uploaded', 1].includes(d.status) && d.isActive
   )
 })
 
 const activeAdvances = computed(() => {
-  return (documents.value || []).filter(d => {
+  return (workflowDocuments.value || []).filter(d => {
     const t = (d.documentType || '').toLowerCase()
     return t.startsWith('avance_') && d.isActive && d.status !== 'rejected' && d.status !== 2
   })
@@ -324,7 +374,7 @@ const nextAdvanceLabel = computed(() => {
 const advanceOptionsList = computed(() => {
   const nums = new Set([1, 2])
   nums.add(nextAdvanceNumber.value)
-  for (const d of documents.value || []) {
+  for (const d of workflowDocuments.value || []) {
     const match = (d.documentType || '').toLowerCase().match(/^avance_(\d+)$/)
     if (match) nums.add(parseInt(match[1], 10))
   }
@@ -349,7 +399,7 @@ const isProjectReadOnly = computed(() => {
 
 const canUploadDocument = computed(() => {
   if (authStore.hasRole('vinculacion')) return false
-  if (isStaff.value) return true
+  if (isStaff.value || isCareerHead.value) return true
   if (isAdvisor.value) return !!currentProject.value?.id && !isProjectReadOnly.value
   if (!currentProject.value?.id) return false
   // Los estudiantes con InnovaTecNM pueden seguir subiendo diplomas/evidencias libremente
@@ -363,6 +413,11 @@ const canUploadDocument = computed(() => {
 function isAdvanceDoc(doc) {
   const t = (doc?.documentType || '').toLowerCase()
   return t.startsWith('avance_') || t === 'proyecto_final'
+}
+
+function isGradableDocType(type) {
+  const t = (type || '').toLowerCase()
+  return ['formato_29', 'formato_29v2', 'formato_30', 'proyecto_final'].includes(t) || t.startsWith('avance_')
 }
 
 // Paginación y Filtros
@@ -400,8 +455,10 @@ const statusForm = ref({
   id: null,
   typeLabel: '',
   fileName: '',
+  documentType: '',
   status: 'approved',
   rejectionReason: '',
+  score: null,
 })
 
 const rawDocumentTypeLabels = {
@@ -599,6 +656,7 @@ async function openProjectDetail(item) {
     showAlert('No se pudo cargar el expediente del proyecto.', 'danger')
   } finally {
     isLoading.value = false
+    loadMissingChecklist()
   }
 }
 
@@ -611,6 +669,12 @@ async function initPage() {
   if (isStudent.value) {
     viewMode.value = 'detail'
     await resolveStudentProject()
+    if (route.query.action === 'upload' || route.query.documentType) {
+      await openUploadModal()
+      if (route.query.documentType) {
+        uploadForm.value.documentType = String(route.query.documentType)
+      }
+    }
   } else {
     await Promise.all([loadCareers(), loadAdvisors()])
     const qPid = route.query.projectId
@@ -621,6 +685,7 @@ async function initPage() {
           currentProject.value = res.data
           viewMode.value = 'detail'
           await loadDocuments()
+          await loadCurrentAdvisorInfo()
           return
         }
       } catch {}
@@ -652,6 +717,7 @@ async function resolveStudentProject() {
     }
   } finally {
     isLoading.value = false
+    loadMissingChecklist()
   }
 }
 
@@ -690,12 +756,14 @@ async function loadInitialProjectForStaff() {
     documents.value = []
   } finally {
     isLoading.value = false
+    loadMissingChecklist()
   }
 }
 
 async function selectProject(project) {
   if (!project || !project.id) return
   currentProject.value = project
+  viewMode.value = 'detail'
   pageNumber.value = 1
   errorMessage.value = ''
   await loadDocuments()
@@ -715,6 +783,7 @@ async function selectProject(project) {
 async function loadDocuments() {
   if (!currentProject.value?.id) {
     documents.value = []
+    workflowDocuments.value = []
     totalCount.value = 0
     totalPages.value = 0
     return
@@ -733,10 +802,11 @@ async function loadDocuments() {
       includeInactive: includeInactive.value,
     }
 
-    const res = await apiClient.get(
-      `/v1/documents/project/${currentProject.value.id}`,
-      { params }
-    )
+    const [res, allDocuments] = await Promise.all([
+      apiClient.get(`/v1/documents/project/${currentProject.value.id}`, { params }),
+      loadProjectDocuments(apiClient, currentProject.value.id),
+    ])
+    workflowDocuments.value = allDocuments
     const data = res.data || {}
     const items = data.items || []
     documents.value = items.filter(
@@ -748,10 +818,12 @@ async function loadDocuments() {
     errorMessage.value =
       err.response?.data?.message || 'Error al obtener los documentos del expediente.'
     documents.value = []
+    workflowDocuments.value = []
     totalCount.value = 0
     totalPages.value = 0
   } finally {
     isLoading.value = false
+    loadMissingChecklist()
   }
 }
 
@@ -790,6 +862,18 @@ async function openUploadModal() {
     return
   }
 
+  if (isStudent.value) {
+    await loadDocuments()
+    if (errorMessage.value) {
+      showAlert('No se pudo actualizar el expediente. Intente nuevamente.', 'danger')
+      return
+    }
+    await fetchStudentDeadlineInfo()
+    if (studentDeadlineInfo.value.isDocumentBlocked) {
+      showAlert(studentDeadlineInfo.value.blockedReason || 'Acceso restringido: Las fechas límite han vencido. Únicamente puede cargar los formatos requeridos pendientes.', 'warning')
+    }
+  }
+
   // Estudiantes InnovaTec pueden subir diplomas continuamente sin bloqueos ni alertas
   if (isAccreditationActive.value) {
     const st = String(currentProject.value?.status || '').toLowerCase()
@@ -810,13 +894,6 @@ async function openUploadModal() {
     return
   }
 
-  if (isStudent.value) {
-    await fetchStudentDeadlineInfo()
-    if (studentDeadlineInfo.value.isDocumentBlocked) {
-      showAlert(studentDeadlineInfo.value.blockedReason || 'Acceso restringido: Las fechas límite han vencido. Únicamente puede cargar los formatos requeridos pendientes.', 'warning')
-    }
-  }
-
   if (!isStaff.value && isProjectReadOnly.value) {
     if (isProjectCompleted.value) {
       showAlert('El expediente de este proyecto concluido se encuentra en modo solo lectura.', 'info')
@@ -827,8 +904,14 @@ async function openUploadModal() {
   }
 
   let defaultDocType = (!hasCartaAceptacion.value && !isAccreditationProject.value) ? 'carta_aceptacion' : ''
-  if (isStudent.value && studentDeadlineInfo.value.isDocumentBlocked) {
-    if (studentDeadlineInfo.value.formato29Status !== 'approved') {
+  if (!isAccreditationProject.value && (cartaAceptacionDoc.value?.status !== 'approved' || isProjectRejected.value)) {
+    defaultDocType = 'carta_aceptacion'
+  }
+  if (route.query.documentType) {
+    defaultDocType = String(route.query.documentType)
+  }
+  if (isStudent.value && studentDeadlineInfo.value.isDocumentBlocked && defaultDocType !== 'carta_aceptacion') {
+    if (!hasApprovedFormato29.value) {
       defaultDocType = 'formato_29'
     } else if (studentDeadlineInfo.value.formato29V2Status !== 'approved' && studentDeadlineInfo.value.formato30Status === 'approved') {
       defaultDocType = 'formato_29v2'
@@ -854,6 +937,13 @@ async function openUploadModal() {
 function closeUploadModal() {
   isUploadModalOpen.value = false
   clearLocalPreview()
+}
+
+async function openResubmitModal(doc) {
+  await openUploadModal()
+  if (doc?.documentType) {
+    uploadForm.value.documentType = doc.documentType
+  }
 }
 
 function onFileSelected(e) {
@@ -915,6 +1005,13 @@ async function handleUploadSubmit() {
     return
   }
 
+  if (isStudent.value && ((uploadForm.value.documentType === 'formato_29' && hasApprovedFormato29.value) ||
+    (uploadForm.value.documentType === 'formato_29v2' && hasApprovedFormato29v2.value) ||
+    (uploadForm.value.documentType === 'formato_30' && hasApprovedFormato30.value))) {
+    showAlert('Este formato ya fue aprobado y no puede volver a subirse.', 'warning')
+    return
+  }
+
   // Validación estricta: formatos subsecuentes requieren Carta de Aceptación obligatoria
   const subsequentFormats = ['formato_29', 'formato_29v2', 'formato_30', 'carta_terminacion', 'proyecto_final']
   const isAdvanceUpload = uploadForm.value.documentType.toLowerCase().startsWith('avance_')
@@ -935,21 +1032,20 @@ async function handleUploadSubmit() {
       }
     }
 
-    // Obtener documentos existentes para este proyecto
-    const existingDocs = documents.value || []
     const tipoSeleccionado = uploadForm.value.documentType.toLowerCase()
 
     // Regla: Formato 29v2 y Formato 30 requieren que Formato 29 esté aprobado por la Coordinación
     if (tipoSeleccionado === 'formato_29v2' || tipoSeleccionado === 'formato_30') {
-      if (!studentDeadlineInfo.value.canUploadSecondPhase) {
+      if (!hasApprovedFormato29.value) {
         showAlert('No se puede subir Formato 29 (segunda entrega) ni Formato 30. Primero debe ser validado y aprobado el Formato 29 por la Coordinación.', 'warning')
         return
       }
     }
 
-    // Regla: Restricción de subida si fecha límite ha vencido
-    if (studentDeadlineInfo.value.isDocumentBlocked) {
-      if (studentDeadlineInfo.value.formato29Status !== 'approved' && tipoSeleccionado !== 'formato_29') {
+    // Regla: Restricción de subida si fecha límite ha vencido (no bloquea formatos de aprobación previa como carta de aceptación)
+    const isPreApprovalFormat = ['carta_aceptacion', 'carta_aprobacion', 'constancia_acreditacion'].includes(tipoSeleccionado)
+    if (studentDeadlineInfo.value.isDocumentBlocked && !isPreApprovalFormat) {
+      if (!hasApprovedFormato29.value && tipoSeleccionado !== 'formato_29') {
         showAlert('La fecha límite del Formato 29 ha vencido. Únicamente tiene permitido cargar el Formato 29 pendiente.', 'warning')
         return
       }
@@ -962,7 +1058,7 @@ async function handleUploadSubmit() {
   }
 
   if (uploadForm.value.documentType === 'proyecto_final') {
-    const existingDocs = documents.value || []
+    const existingDocs = workflowDocuments.value || []
     const isF29Approved = existingDocs.some(d => d.documentType === 'formato_29' && (d.status === 'approved' || d.status === 1) && d.isActive)
     const isF29v2Approved = existingDocs.some(d => d.documentType === 'formato_29v2' && (d.status === 'approved' || d.status === 1) && d.isActive)
     const isF30Approved = existingDocs.some(d => d.documentType === 'formato_30' && (d.status === 'approved' || d.status === 1) && d.isActive)
@@ -1070,6 +1166,7 @@ async function openStatusModal(doc) {
     documentType: (doc.documentType || '').toLowerCase(),
     status: doc.status || 'approved',
     rejectionReason: doc.rejectionReason || '',
+    score: doc.score ?? null,
   }
   isStatusModalOpen.value = true
   if (previewObjectUrl.value) {
@@ -1128,12 +1225,23 @@ async function handleSaveStatus() {
     }
   }
 
+  const needsScore = statusForm.value.status === 'approved' && isGradableDocType(statusForm.value.documentType)
+  let parsedScore = null
+  if (needsScore) {
+    parsedScore = parseFloat(statusForm.value.score)
+    if (isNaN(parsedScore) || parsedScore < 0 || parsedScore > 100) {
+      showAlert('Para aprobar este formato o reporte debes ingresar una calificación válida entre 0 y 100.', 'warning')
+      return
+    }
+  }
+
   isSubmitting.value = true
   try {
     const payload = {
       status: statusForm.value.status,
       rejectionReason: statusForm.value.rejectionReason.trim(),
       documentType: statusForm.value.documentType,
+      ...(needsScore ? { score: parsedScore } : {}),
     }
     await apiClient.patch(`/v1/documents/${statusForm.value.id}/status`, payload)
 
@@ -1625,6 +1733,110 @@ onMounted(() => {
         </div>
       </div>
 
+      <!-- Panel de Control del Asesor: Comprobación de Documentos Faltantes -->
+      <div
+        v-if="canViewAdvisorMissingChecklist && currentProject && (missingChecklist || isLoadingMissingChecklist)"
+        id="advisorMissingDocumentsPanel"
+        class="tecnm-card tecnm-mb-3"
+        style="border-left: 5px solid var(--tecnm-blue-primary, #1b396a); background: #ffffff; box-shadow: 0 2px 6px rgba(0,0,0,0.06); margin-bottom: 1.25rem;"
+      >
+        <div class="tecnm-card-header" style="background: #f8fafc; padding: 0.75rem 1.25rem; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.5rem;">
+          <div style="display: flex; align-items: center; gap: 0.5rem;">
+            <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" fill="none" viewBox="0 0 24 24" stroke="var(--tecnm-blue-primary, #1b396a)" stroke-width="2">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M9 12h3.75M9 15h3.75M9 18h3.75m3 .75H18a2.25 2.25 0 0 0 2.25-2.25V6.108c0-1.135-.845-2.098-1.976-2.192a48.424 48.424 0 0 0-1.123-.08m-5.801 0c-.065.21-.1.433-.1.664 0 .414.336.75.75.75h4.5a.75.75 0 0 0 .75-.75 2.25 2.25 0 0 0-.1-.664m-5.8 0A2.251 2.251 0 0 1 13.5 2.25H15c1.012 0 1.867.668 2.15 1.586m-5.8 0c-.376.023-.75.05-1.124.08C9.095 4.01 8.25 4.973 8.25 6.108V8.25m0 0H4.875c-.621 0-1.125.504-1.125 1.125v11.25c0 .621.504 1.125 1.125 1.125h9.75c.621 0 1.125-.504 1.125-1.125V9.375c0-.621-.504-1.125-1.125-1.125H8.25ZM6.75 12h.008v.008H6.75V12Zm0 3h.008v.008H6.75V15Zm0 3h.008v.008H6.75V18Z" />
+            </svg>
+            <h3 class="tecnm-card-title" style="font-size: 0.95rem; margin: 0; font-weight: 700; color: #1e293b;">
+              Control de Asesor: Documentos Pendientes de Subir por el Alumno
+            </h3>
+          </div>
+          <div v-if="missingChecklist" style="display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap;">
+            <span v-if="missingChecklist.isComplete" class="tecnm-badge tecnm-badge-success" style="font-weight: 600;">
+              ✓ Expediente Completo ({{ missingChecklist.totalUploaded }}/{{ missingChecklist.totalRequired }})
+            </span>
+            <span v-else class="tecnm-badge tecnm-badge-warning" style="font-weight: 600;">
+              {{ missingChecklist.totalMissing }} {{ missingChecklist.totalMissing === 1 ? 'documento pendiente' : 'documentos pendientes' }} por subir
+            </span>
+            <button
+              type="button"
+              class="tecnm-btn tecnm-btn-ghost tecnm-btn-sm"
+              style="padding: 0.2rem 0.5rem; font-size: 0.78rem;"
+              title="Recargar comprobación"
+              :disabled="isLoadingMissingChecklist"
+              @click="loadMissingChecklist"
+            >
+              🔄 Actualizar
+            </button>
+          </div>
+        </div>
+
+        <div class="tecnm-card-body" style="padding: 1rem 1.25rem;">
+          <div v-if="isLoadingMissingChecklist" class="tecnm-text-muted" style="padding: 0.5rem; font-size: 0.88rem;">
+            Verificando documentos obligatorios del alumno...
+          </div>
+          <div v-else-if="missingChecklistError" class="tecnm-text-danger" style="font-size: 0.88rem;">
+            {{ missingChecklistError }}
+          </div>
+          <div v-else-if="missingChecklist">
+            <!-- Caso 1: Expediente completo -->
+            <div
+              v-if="missingChecklist.isComplete"
+              style="display: flex; align-items: center; gap: 0.75rem; background: #ecfdf5; border: 1px solid #a7f3d0; border-radius: 8px; padding: 0.75rem 1rem;"
+            >
+              <span style="font-size: 1.25rem;">🎉</span>
+              <div>
+                <strong style="color: #065f46; font-size: 0.9rem;">El alumno ha subido todos los documentos requeridos de su residencia.</strong>
+                <p style="margin: 0; font-size: 0.8rem; color: #047857;">
+                  Todos los formatos de seguimiento y entregables oficiales se encuentran registrados y al corriente en el expediente digital.
+                </p>
+              </div>
+            </div>
+
+            <!-- Caso 2: Documentos faltantes por subir -->
+            <div v-else>
+              <div style="font-size: 0.85rem; color: #475569; margin-bottom: 0.75rem;">
+                Los siguientes documentos obligatorios <strong>aún NO han sido entregados</strong> o requieren corrección por parte del alumno:
+              </div>
+
+              <div style="display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 0.75rem;">
+                <div
+                  v-for="item in missingChecklist.missingDocuments"
+                  :key="item.documentType"
+                  style="border: 1px solid #e2e8f0; border-radius: 6px; padding: 0.75rem; background: #fafbfc; display: flex; flex-direction: column; justify-content: space-between; gap: 0.5rem;"
+                  :style="item.isOverdue ? 'border-color: #fca5a5; background: #fff5f5;' : ''"
+                >
+                  <div>
+                    <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 0.5rem; margin-bottom: 0.25rem;">
+                      <span style="font-weight: 600; font-size: 0.88rem; color: #1e293b;">
+                        {{ item.name }}
+                      </span>
+                      <span
+                        class="tecnm-badge"
+                        :class="item.isOverdue ? 'tecnm-badge-danger' : 'tecnm-badge-warning'"
+                        style="font-size: 0.7rem; white-space: nowrap;"
+                      >
+                        {{ item.isOverdue ? 'Vencido' : 'Faltante' }}
+                      </span>
+                    </div>
+
+                    <p style="margin: 0; font-size: 0.78rem; color: #64748b; line-height: 1.35;">
+                      {{ item.statusNote }}
+                    </p>
+
+                    <div v-if="item.prerequisite" style="margin-top: 0.35rem; font-size: 0.72rem; color: #94a3b8;">
+                      <em>Pre-requisito: {{ item.prerequisite }}</em>
+                    </div>
+                  </div>
+
+                  <div v-if="item.deadline" style="font-size: 0.75rem; color: #b91c1c; font-weight: 500; margin-top: 0.25rem;">
+                    Fecha límite: {{ new Date(item.deadline).toLocaleDateString('es-MX') }}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
       <!-- Tarjeta Principal con Lista de Documentos -->
       <div class="tecnm-card">
         <div class="tecnm-card-header">
@@ -1807,9 +2019,30 @@ onMounted(() => {
                 <td>{{ formatTecNMDate(doc.uploadedAt || doc.createdAt) }}</td>
                 <td>
                   <TecnmBadge :status="doc.status" />
+                  <div
+                    v-if="doc.score !== null && doc.score !== undefined"
+                    style="margin-top: 0.3rem; font-size: 0.8rem; font-weight: 600; color: #166534; background: #dcfce7; display: inline-block; padding: 0.15rem 0.5rem; border-radius: 4px;"
+                  >
+                    Calificación: {{ doc.score }} / 100
+                  </div>
+                  <div
+                    v-if="doc.rejectionReason"
+                    style="margin-top: 0.35rem; font-size: 0.8rem; color: #b91c1c; background: #fef2f2; padding: 0.25rem 0.5rem; border-radius: 4px; border-left: 3px solid #dc2626;"
+                  >
+                    <strong>Observaciones:</strong> {{ doc.rejectionReason }}
+                  </div>
                 </td>
                 <td>
                   <div class="tecnm-row-actions">
+                    <button
+                      v-if="isStudent && (doc.status === 'rejected' || (isProjectRejected && ['carta_aceptacion', 'carta_aprobacion'].includes((doc.documentType || '').toLowerCase())))"
+                      type="button"
+                      class="tecnm-btn tecnm-btn-warning tecnm-btn-sm"
+                      title="Subir corrección de este documento"
+                      @click="openResubmitModal(doc)"
+                    >
+                      ↻ Re-subir
+                    </button>
                     <button
                       type="button"
                       class="tecnm-btn tecnm-btn-secondary tecnm-btn-sm"
@@ -1844,7 +2077,7 @@ onMounted(() => {
                       📄 Convertir a Carta
                     </button>
                     <button
-                      v-if="isAdvisor && isAdvanceDoc(doc) && !isProjectReadOnly"
+                      v-if="(isAdvisor || isCareerHead) && isAdvanceDoc(doc) && !isProjectReadOnly"
                       type="button"
                       class="tecnm-btn tecnm-btn-secondary tecnm-btn-sm"
                       title="Subir actualización o corrección editada de este archivo"
@@ -1861,7 +2094,7 @@ onMounted(() => {
                       Auditoría
                     </button>
                     <button
-                      v-if="(isStaff || (isAdvisor && isAdvanceDoc(doc))) && !authStore.hasRole('vinculacion')"
+                      v-if="(isStaff || ((isAdvisor || isCareerHead) && isAdvanceDoc(doc))) && !authStore.hasRole('vinculacion')"
                       type="button"
                       class="tecnm-btn tecnm-btn-danger tecnm-btn-sm"
                       @click="handleDeleteDocument(doc)"
@@ -1939,7 +2172,7 @@ onMounted(() => {
                 Diploma / Constancia de Acreditación (InnovaTecNM / HackaTec)
               </option>
               <option
-                v-if="!isAccreditationProject && (!hasCartaAceptacion || cartaAceptacionDoc?.status === 'rejected' || isStaff)"
+                v-if="!isAccreditationProject"
                 value="carta_aceptacion"
               >
                 Carta de Aceptación / Aprobación *
@@ -1956,7 +2189,7 @@ onMounted(() => {
                 </template>
                 <template v-else>
                   <option
-                    v-if="nextAdvanceNumber === 1 || studentDeadlineInfo.canUploadSecondPhase"
+                    v-if="nextAdvanceNumber === 1 || hasApprovedFormato29"
                     :value="`avance_${nextAdvanceNumber}`"
                   >
                     {{ nextAdvanceLabel }}
@@ -1964,19 +2197,19 @@ onMounted(() => {
                 </template>
               </template>
               <option
-                v-if="(hasCartaAceptacion || isAccreditationProject) && (isProjectApproved || isStaff) && (!isStudent || !studentDeadlineInfo.isDocumentBlocked || (studentDeadlineInfo.isDocumentBlocked && studentDeadlineInfo.formato29Status !== 'approved'))"
+                v-if="(hasCartaAceptacion || isAccreditationProject) && (isProjectApproved || isStaff) && (!isStudent || !hasApprovedFormato29) && (!isStudent || !studentDeadlineInfo.isDocumentBlocked || (studentDeadlineInfo.isDocumentBlocked && !hasApprovedFormato29))"
                 value="formato_29"
               >
                 Formato 29 (Primer Seguimiento)
               </option>
               <option
-                v-if="(hasCartaAceptacion || isAccreditationProject) && (isProjectApproved || isStaff) && (!isStudent || studentDeadlineInfo.canUploadSecondPhase) && (!isStudent || !studentDeadlineInfo.isDocumentBlocked || (studentDeadlineInfo.isDocumentBlocked && studentDeadlineInfo.formato29Status === 'approved'))"
+                v-if="(hasCartaAceptacion || isAccreditationProject) && (isProjectApproved || isStaff) && (!isStudent || (hasApprovedFormato29 && !hasApprovedFormato29v2)) && (!isStudent || !studentDeadlineInfo.isDocumentBlocked || (studentDeadlineInfo.isDocumentBlocked && hasApprovedFormato29))"
                 value="formato_29v2"
               >
                 Formato 29 (Segundo Seguimiento)
               </option>
               <option
-                v-if="(hasCartaAceptacion || isAccreditationProject) && (isProjectApproved || isStaff) && (!isStudent || studentDeadlineInfo.canUploadSecondPhase) && (!isStudent || !studentDeadlineInfo.isDocumentBlocked || (studentDeadlineInfo.isDocumentBlocked && studentDeadlineInfo.formato29Status === 'approved'))"
+                v-if="(hasCartaAceptacion || isAccreditationProject) && (isProjectApproved || isStaff) && (!isStudent || (hasApprovedFormato29 && !hasApprovedFormato30)) && (!isStudent || !studentDeadlineInfo.isDocumentBlocked || (studentDeadlineInfo.isDocumentBlocked && hasApprovedFormato29))"
                 value="formato_30"
               >
                 Formato 30 (Evaluación Final)
@@ -2011,11 +2244,11 @@ onMounted(() => {
               v-if="isStudent && studentDeadlineInfo.isDocumentBlocked"
               style="margin-top: 0.5rem; padding: 0.5rem 0.75rem; background: #fff5f5; border: 1px solid #fecaca; border-radius: 4px; color: #b91c1c; font-size: 0.85rem;"
             >
-              <strong>Atención:</strong> Acceso restringido por fecha límite vencida. Únicamente puede cargar y entregar los formatos oficiales pendientes ({{ studentDeadlineInfo.formato29Status !== 'approved' ? 'Formato 29' : 'Formato 29v2 y Formato 30' }}).
+              <strong>Atención:</strong> Acceso restringido por fecha límite vencida. Únicamente puede cargar y entregar los formatos oficiales pendientes ({{ !hasApprovedFormato29 ? 'Formato 29' : 'Formato 29v2 y Formato 30' }}).
             </div>
 
             <small
-              v-if="isStudent && !studentDeadlineInfo.canUploadSecondPhase && !studentDeadlineInfo.isDocumentBlocked"
+              v-if="isStudent && !hasApprovedFormato29 && !studentDeadlineInfo.isDocumentBlocked"
               class="tecnm-form-hint"
               style="color: var(--tecnm-gray-600); margin-top: 0.35rem; display: block;"
             >
@@ -2352,6 +2585,25 @@ onMounted(() => {
               <option value="rejected">Rechazado</option>
               <option value="under_review">En Revisión</option>
             </select>
+          </div>
+
+          <div
+            v-if="statusForm.status === 'approved' && isGradableDocType(statusForm.documentType)"
+            id="docScoreGroup"
+            class="tecnm-form-group"
+          >
+            <label for="docScoreInput" class="tecnm-label">Calificación del Documento (0 - 100) *</label>
+            <input
+              id="docScoreInput"
+              v-model.number="statusForm.score"
+              type="number"
+              min="0"
+              max="100"
+              step="0.1"
+              class="tecnm-form-control"
+              placeholder="Ej. 95"
+              required
+            />
           </div>
 
           <div
